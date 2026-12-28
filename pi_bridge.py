@@ -5,7 +5,7 @@ from pathlib import Path
 
 SERIAL_PORT = "/dev/ttyACM0"
 BAUD_RATE = 115200
-HERMES_LOGS = Path.home() / ".hermes" / "logs"
+HERMES_LOGS = Path("/home/hermesbot/.hermes/logs")
 GATEWAY_LOG = HERMES_LOGS / "gateway.log"
 AGENT_LOG = HERMES_LOGS / "agent.log"
 
