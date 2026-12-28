@@ -54,7 +54,8 @@ def main():
 
     current_state = "idle"
     last_activity = 0
-    IDLE_TIMEOUT = 15  # Seconds after a reply before turning LEDs off
+    MESSAGE_TIMEOUT = 15  # Green light stays on for 15s after reply arrives
+    THINKING_TIMEOUT = 90  # Safety timeout (90s) only if Hermes ever hangs
 
     while True:
         try:
@@ -74,7 +75,10 @@ def main():
                         last_activity = now
                         current_state = send_state(ser, "error", current_state)
 
-            if current_state != "idle" and (time.time() - last_activity) > IDLE_TIMEOUT:
+            elapsed = time.time() - last_activity
+            if current_state == "thinking" and elapsed > THINKING_TIMEOUT:
+                current_state = send_state(ser, "idle", current_state)
+            elif current_state in ("message", "error") and elapsed > MESSAGE_TIMEOUT:
                 current_state = send_state(ser, "idle", current_state)
 
             time.sleep(0.1)
