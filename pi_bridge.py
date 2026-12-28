@@ -7,18 +7,27 @@ SERIAL_PORT = "/dev/ttyACM0"
 BAUD_RATE = 115200
 HERMES_LOGS = Path("/home/hermesbot/.hermes/logs")
 GATEWAY_LOG = HERMES_LOGS / "gateway.log"
-AGENT_LOG = HERMES_LOGS / "agent.log"
 
-# Keywords in Hermes logs that signal activity vs. completion
-THINKING_MARKERS = ("turn", "tool", "executing", "running", "cron", "session", "inbound", "processing")
-MESSAGE_MARKERS = ("sent", "delivered", "reply", "outbound", "completed", "finished")
-ERROR_MARKERS = ("error", "exception", "failed", "refused")
+# Exact Hermes Telegram phrases (ignores housekeeping & background ticks)
+THINKING_MARKERS = (
+    "inbound message: platform=telegram",
+    "running cron job",
+)
+MESSAGE_MARKERS = (
+    "[telegram] sending response",
+    "response ready: platform=telegram",
+)
+ERROR_MARKERS = (
+    "traceback (most recent call last)",
+    "fatal error",
+    "api_calls=0",
+)
 
 def open_pico():
     while True:
         try:
             ser = serial.Serial(SERIAL_PORT, BAUD_RATE, timeout=1)
-            time.sleep(2)  # Give Pico a moment after serial connect
+            time.sleep(2)
             print(f"Connected to Pico on {SERIAL_PORT}")
             return ser
         except Exception as e:
@@ -27,25 +36,21 @@ def open_pico():
 
 def send_state(ser, state, current_state):
     if state != current_state:
-        try:
-            ser.write(f"{state}\n".encode("utf-8"))
-            print(f"Sent state -> {state}")
-            return state
-        except Exception:
-            raise
+        ser.write(f"{state}\n".encode("utf-8"))
+        print(f"Sent state -> {state}")
+        return state
     return current_state
 
 def tail_file(path):
     if not path.exists():
         return None
     f = open(path, "r", encoding="utf-8", errors="ignore")
-    f.seek(0, os.SEEK_END)  # Start watching only new lines
+    f.seek(0, os.SEEK_END)
     return f
 
 def main():
     ser = open_pico()
     gw_file = tail_file(GATEWAY_LOG)
-    ag_file = tail_file(AGENT_LOG)
 
     current_state = "idle"
     last_activity = 0
@@ -53,26 +58,23 @@ def main():
 
     while True:
         try:
-            new_lines = []
-            for f in (gw_file, ag_file):
-                if f:
-                    line = f.readline()
-                    if line:
-                        new_lines.append(line.lower())
+            if gw_file:
+                line = gw_file.readline()
+                if line:
+                    low = line.lower()
+                    now = time.time()
 
-            now = time.time()
+                    if any(k in low for k in THINKING_MARKERS):
+                        last_activity = now
+                        current_state = send_state(ser, "thinking", current_state)
+                    elif any(k in low for k in MESSAGE_MARKERS):
+                        last_activity = now
+                        current_state = send_state(ser, "message", current_state)
+                    elif any(k in low for k in ERROR_MARKERS):
+                        last_activity = now
+                        current_state = send_state(ser, "error", current_state)
 
-            for line in new_lines:
-                last_activity = now
-                if any(k in line for k in ERROR_MARKERS):
-                    current_state = send_state(ser, "error", current_state)
-                elif any(k in line for k in MESSAGE_MARKERS):
-                    current_state = send_state(ser, "message", current_state)
-                elif any(k in line for k in THINKING_MARKERS):
-                    current_state = send_state(ser, "thinking", current_state)
-
-            # Return to idle (lights off) after message has been shown for 15s
-            if current_state != "idle" and (now - last_activity) > IDLE_TIMEOUT:
+            if current_state != "idle" and (time.time() - last_activity) > IDLE_TIMEOUT:
                 current_state = send_state(ser, "idle", current_state)
 
             time.sleep(0.1)
