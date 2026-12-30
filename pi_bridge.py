@@ -1,4 +1,6 @@
 import os
+import select
+import subprocess
 import time
 import serial
 from pathlib import Path
@@ -8,17 +10,18 @@ BAUD_RATE = 115200
 HERMES_LOGS = Path("/home/hermesbot/.hermes/logs")
 GATEWAY_LOG = HERMES_LOGS / "gateway.log"
 
-# Exact Hermes Telegram phrases (ignores housekeeping & background ticks)
+MESSAGE_TIMEOUT = 15    # Green/red light stays on for 15s after completion
+THINKING_TIMEOUT = 90   # Safety timeout (90s) if a job ever hangs
+
+# Exact Telegram gateway markers
 THINKING_MARKERS = (
     "inbound message: platform=telegram",
-    "running cron job",
 )
 MESSAGE_MARKERS = (
     "[telegram] sending response",
     "response ready: platform=telegram",
 )
 ERROR_MARKERS = (
-    "traceback (most recent call last)",
     "fatal error",
     "api_calls=0",
 )
@@ -48,23 +51,33 @@ def tail_file(path):
     f.seek(0, os.SEEK_END)
     return f
 
+def start_journal_watcher():
+    # Stream new systemd journal lines so we catch hermes-worker-cron scopes
+    return subprocess.Popen(
+        ["journalctl", "-f", "-n", "0", "--no-pager"],
+        stdout=subprocess.PIPE,
+        stderr=subprocess.DEVNULL,
+        text=True,
+        bufsize=1,
+    )
+
 def main():
     ser = open_pico()
     gw_file = tail_file(GATEWAY_LOG)
+    journal_proc = start_journal_watcher()
 
     current_state = "idle"
     last_activity = 0
-    MESSAGE_TIMEOUT = 15  # Green light stays on for 15s after reply arrives
-    THINKING_TIMEOUT = 90  # Safety timeout (90s) only if Hermes ever hangs
 
     while True:
         try:
+            now = time.time()
+
+            # 1. Check gateway.log for Telegram messages
             if gw_file:
                 line = gw_file.readline()
                 if line:
                     low = line.lower()
-                    now = time.time()
-
                     if any(k in low for k in THINKING_MARKERS):
                         last_activity = now
                         current_state = send_state(ser, "thinking", current_state)
@@ -75,13 +88,27 @@ def main():
                         last_activity = now
                         current_state = send_state(ser, "error", current_state)
 
+            # 2. Non-blocking check on journalctl for scheduled cron workers
+            if journal_proc.stdout:
+                ready, _, _ = select.select([journal_proc.stdout], [], [], 0.05)
+                if ready:
+                    jline = journal_proc.stdout.readline()
+                    if jline and "hermes-worker-cron-" in jline:
+                        if "started hermes-worker-cron-" in jline.lower():
+                            last_activity = now
+                            current_state = send_state(ser, "thinking", current_state)
+                        elif "consumed" in jline.lower():
+                            last_activity = now
+                            current_state = send_state(ser, "message", current_state)
+            else:
+                time.sleep(0.05)
+
+            # 3. Auto-return to idle after timeout
             elapsed = time.time() - last_activity
             if current_state == "thinking" and elapsed > THINKING_TIMEOUT:
                 current_state = send_state(ser, "idle", current_state)
             elif current_state in ("message", "error") and elapsed > MESSAGE_TIMEOUT:
                 current_state = send_state(ser, "idle", current_state)
-
-            time.sleep(0.1)
 
         except serial.SerialException:
             print("Pico disconnected, reconnecting...")
