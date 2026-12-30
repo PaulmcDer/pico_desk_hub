@@ -13,7 +13,6 @@ GATEWAY_LOG = HERMES_LOGS / "gateway.log"
 MESSAGE_TIMEOUT = 15    # Green/red light stays on for 15s after completion
 THINKING_TIMEOUT = 90   # Safety timeout (90s) if a job ever hangs
 
-# Exact Telegram gateway markers
 THINKING_MARKERS = (
     "inbound message: platform=telegram",
 )
@@ -52,7 +51,6 @@ def tail_file(path):
     return f
 
 def start_journal_watcher():
-    # Stream new systemd journal lines so we catch hermes-worker-cron scopes
     return subprocess.Popen(
         ["journalctl", "-f", "-n", "0", "--no-pager"],
         stdout=subprocess.PIPE,
@@ -73,7 +71,7 @@ def main():
         try:
             now = time.time()
 
-            # 1. Check gateway.log for Telegram messages
+            # 1. Check gateway.log for Telegram messages (and handle log rotation)
             if gw_file:
                 line = gw_file.readline()
                 if line:
@@ -87,21 +85,30 @@ def main():
                     elif any(k in low for k in ERROR_MARKERS):
                         last_activity = now
                         current_state = send_state(ser, "error", current_state)
+                elif GATEWAY_LOG.exists() and GATEWAY_LOG.stat().st_size < gw_file.tell():
+                    gw_file.close()
+                    gw_file = tail_file(GATEWAY_LOG)
+            else:
+                gw_file = tail_file(GATEWAY_LOG)
 
             # 2. Non-blocking check on journalctl for scheduled cron workers
-            if journal_proc.stdout:
-                ready, _, _ = select.select([journal_proc.stdout], [], [], 0.05)
-                if ready:
+            if journal_proc.stdout and journal_proc.poll() is None:
+                ready, _, _ = select.select([journal_proc.stdout], [], [], 0)
+                while ready:
                     jline = journal_proc.stdout.readline()
-                    if jline and "hermes-worker-cron-" in jline:
-                        if "started hermes-worker-cron-" in jline.lower():
+                    if not jline:
+                        break
+                    if "hermes-worker-cron-" in jline:
+                        jlow = jline.lower()
+                        if "started hermes-worker-cron-" in jlow:
                             last_activity = now
                             current_state = send_state(ser, "thinking", current_state)
-                        elif "consumed" in jline.lower():
+                        elif "consumed" in jlow:
                             last_activity = now
                             current_state = send_state(ser, "message", current_state)
+                    ready, _, _ = select.select([journal_proc.stdout], [], [], 0)
             else:
-                time.sleep(0.05)
+                journal_proc = start_journal_watcher()
 
             # 3. Auto-return to idle after timeout
             elapsed = time.time() - last_activity
@@ -110,10 +117,16 @@ def main():
             elif current_state in ("message", "error") and elapsed > MESSAGE_TIMEOUT:
                 current_state = send_state(ser, "idle", current_state)
 
+            # Guaranteed sleep so CPU usage stays at 0.0%
+            time.sleep(0.1)
+
         except serial.SerialException:
             print("Pico disconnected, reconnecting...")
             ser = open_pico()
             current_state = "idle"
+        except Exception as e:
+            print(f"Bridge error: {e}")
+            time.sleep(1)
 
 if __name__ == "__main__":
     main()
