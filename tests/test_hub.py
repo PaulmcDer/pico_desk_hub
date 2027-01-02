@@ -37,7 +37,25 @@ machine.Pin = FakePin
 machine.ADC = lambda channel: types.SimpleNamespace(read_u16=lambda: 14000)
 neopixel = types.ModuleType("neopixel")
 neopixel.NeoPixel = lambda pin, count: mock.MagicMock()
+
+
+class FakeRadio:
+    def __init__(self):
+        self.on = False
+
+    def active(self, enabled=None):
+        if enabled is not None:
+            self.on = enabled
+        return self.on
+
+
+network = types.ModuleType("network")
+network.STA_IF = 0
+network.WLAN = lambda interface: FakeRadio()
+bluetooth = types.ModuleType("bluetooth")
+bluetooth.BLE = FakeRadio
 sys.modules.update(machine=machine, neopixel=neopixel,
+                   network=network, bluetooth=bluetooth,
                    uselect=types.ModuleType("uselect"))
 
 import hermes
@@ -67,6 +85,23 @@ class FirmwareTests(unittest.TestCase):
                      '{"cmd":"reboot"}', '{bad', '[]'):
             self.assertIsNotNone(firmware.handle_command(line), line)
         self.assertNotIn(0, firmware.pins)
+
+    def test_set_radio_is_reported_in_snapshot(self):
+        for radio in ("wifi", "ble"):
+            for enabled in (True, False):
+                line = json.dumps({"cmd": "set_radio", "radio": radio,
+                                   "enabled": enabled})
+                self.assertIsNone(firmware.handle_command(line))
+                self.assertIs(firmware.snapshot()["radios"][radio], enabled)
+
+    def test_set_radio_rejections(self):
+        for line in ('{"cmd":"set_radio","radio":"lora","enabled":true}',
+                     '{"cmd":"set_radio","radio":[],"enabled":true}',
+                     '{"cmd":"set_radio","radio":"wifi","enabled":1}',
+                     '{"cmd":"set_radio","radio":"wifi"}'):
+            self.assertIsNotNone(firmware.handle_command(line), line)
+        self.assertEqual(firmware.snapshot()["radios"],
+                         {"wifi": False, "ble": False})
 
     def test_listener_keeps_led_words_and_passes_json(self):
         text = 'thinking\n' + 'x' * 400 + '\n{"cmd":"a"}\nidle\nmess'

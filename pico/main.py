@@ -28,6 +28,25 @@ pins = {n: machine.Pin(n, machine.Pin.IN) for n in FREE_PINS}
 outputs = set()
 
 
+def find_radios():
+    """The radios this firmware can switch. A plain Pico has neither."""
+    radios = {}
+    try:
+        import network
+        radios["wifi"] = network.WLAN(network.STA_IF)
+    except (ImportError, AttributeError, OSError, RuntimeError):
+        pass
+    try:
+        import bluetooth
+        radios["ble"] = bluetooth.BLE()
+    except (ImportError, AttributeError, OSError, RuntimeError):
+        pass
+    return radios
+
+
+radios = find_radios()
+
+
 def temperature():
     """Chip temperature in Celsius (not room temperature)."""
     volts = machine.ADC(4).read_u16() * 3.3 / 65535
@@ -43,14 +62,33 @@ def snapshot():
     lit = 0 if leds.current_state == "idle" else 1
     for n in RESERVED_PINS:
         status[str(n)] = {"mode": "OUT", "val": lit}
-    return {"board": "pico2w", "pins": status, "temp": temperature(),
-            "state": leds.current_state}
+    message = {"board": "pico2w", "pins": status, "temp": temperature(),
+               "state": leds.current_state}
+    if radios:
+        message["radios"] = {name: bool(radio.active())
+                             for name, radio in radios.items()}
+    return message
+
+
+def set_radio(radio, enabled):
+    """Switch Wi-Fi or BLE. Returns an error message, or None if fine."""
+    if radio not in radios:  # a list as radio raises TypeError
+        return "radio not available"
+    if type(enabled) is not bool:
+        return "enabled must be true or false"
+    try:
+        radios[radio].active(enabled)
+    except (OSError, RuntimeError, MemoryError):
+        return "radio change failed"
+    return None
 
 
 def handle_command(line):
     """Run one JSON command. Returns an error message, or None if fine."""
     try:
         command = json.loads(line)
+        if command["cmd"] == "set_radio":
+            return set_radio(command["radio"], command["enabled"])
         if command["cmd"] != "set_pin":
             return "unknown command"
         number, value = command["pin"], command["val"]
