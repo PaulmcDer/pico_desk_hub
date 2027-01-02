@@ -42,6 +42,13 @@ neopixel.NeoPixel = lambda pin, count: mock.MagicMock()
 class FakeRadio:
     def __init__(self):
         self.on = False
+        self.advertising = None
+
+    def gap_advertise(self, interval, adv_data=None, connectable=True):
+        self.advertising = None if interval is None else (adv_data, connectable)
+
+    def scan(self):
+        return [object()] * 3
 
     def active(self, enabled=None):
         if enabled is not None:
@@ -93,6 +100,32 @@ class FirmwareTests(unittest.TestCase):
                                    "enabled": enabled})
                 self.assertIsNone(firmware.handle_command(line))
                 self.assertIs(firmware.snapshot()["radios"][radio], enabled)
+
+    def switch(self, radio, enabled):
+        return firmware.handle_command(json.dumps(
+            {"cmd": "set_radio", "radio": radio, "enabled": enabled}))
+
+    def test_ble_advertises_only_while_on(self):
+        ble = firmware.radios["ble"]
+        self.assertIsNone(self.switch("ble", True))
+        self.assertEqual(ble.advertising,
+                         (b"\x02\x01\x06\x0c\x09Pico2W-Test", False))
+        self.assertIsNone(self.switch("ble", False))
+        self.assertIsNone(ble.advertising)
+
+    def test_wifi_scan_count_is_reported_only_while_on(self):
+        self.assertIsNone(self.switch("wifi", True))
+        self.assertEqual(firmware.snapshot()["radios"]["wifi_nets"], 3)
+        self.assertIsNone(self.switch("wifi", False))
+        self.assertNotIn("wifi_nets", firmware.snapshot()["radios"])
+
+    def test_failed_scan_leaves_wifi_on_without_a_count(self):
+        self.addCleanup(self.switch, "wifi", False)
+        with mock.patch.object(firmware.radios["wifi"], "scan", side_effect=OSError):
+            self.assertIsNone(self.switch("wifi", True))
+        radios = firmware.snapshot()["radios"]
+        self.assertTrue(radios["wifi"])
+        self.assertNotIn("wifi_nets", radios)
 
     def test_set_radio_rejections(self):
         for line in ('{"cmd":"set_radio","radio":"lora","enabled":true}',

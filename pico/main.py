@@ -27,6 +27,10 @@ FREE_PINS = tuple(n for n in tuple(range(23)) + (26, 27, 28)
 pins = {n: machine.Pin(n, machine.Pin.IN) for n in FREE_PINS}
 outputs = set()
 
+BLE_NAME = "Pico2W-Test"
+ADVERTISE_US = 250_000  # one advertisement every 250 ms
+wifi_nets = None  # networks seen by the scan when Wi-Fi was switched on
+
 
 def find_radios():
     """The radios this firmware can switch. A plain Pico has neither."""
@@ -67,7 +71,28 @@ def snapshot():
     if radios:
         message["radios"] = {name: bool(radio.active())
                              for name, radio in radios.items()}
+        if message["radios"].get("wifi") and wifi_nets is not None:
+            message["radios"]["wifi_nets"] = wifi_nets
     return message
+
+
+def advertise(ble):
+    """Make the board show up in a phone's BLE scanner. Nobody can connect."""
+    name = BLE_NAME.encode()
+    # Each field is: length, type, value. 0x01 = flags, 0x09 = full name.
+    data = b"\x02\x01\x06" + bytes((len(name) + 1, 0x09)) + name
+    ble.gap_advertise(ADVERTISE_US, adv_data=data, connectable=False)
+
+
+def scan_wifi(wlan):
+    """Count nearby networks, or None if the scan fails.
+
+    scan() blocks for a few seconds: LEDs and telemetry pause meanwhile.
+    """
+    try:
+        return len(wlan.scan())
+    except (OSError, RuntimeError, MemoryError):
+        return None
 
 
 def set_radio(radio, enabled):
@@ -76,10 +101,18 @@ def set_radio(radio, enabled):
         return "radio not available"
     if type(enabled) is not bool:
         return "enabled must be true or false"
+    global wifi_nets
+    device = radios[radio]
     try:
-        radios[radio].active(enabled)
+        if radio == "ble" and not enabled and device.active():
+            device.gap_advertise(None)  # stop advertising before power off
+        device.active(enabled)
+        if radio == "ble" and enabled:
+            advertise(device)
     except (OSError, RuntimeError, MemoryError):
         return "radio change failed"
+    if radio == "wifi":
+        wifi_nets = scan_wifi(device) if enabled else None
     return None
 
 
